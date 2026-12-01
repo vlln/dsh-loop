@@ -60,13 +60,13 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 const LOOPS_PATH = '/plugins/dsh-loop/loops'
 
 /**
- * 轮询间隔：60s 的旧值带来两类真实故障——（1）用户在聊天框敲 `/loop` 后
- * 状态条最长一分钟才出现，读作「命令没有挂成 loop」；（2）pause/resume/
- * edit 的服务端状态与界面滞后严重。轮询是状态唯一来源（loop 无事件通道），
- * 折衷取 3s：量级上无感（单行 JSON），状态滞后从「分钟级」降到「眨眼级」。
- * 倒计时本身仍走本地 1s ticker，不依赖轮询。
+ * 兜底轮询间隔：主通道是 SSE（`?events=1` 长连接，Node half 在任何 loop
+ * 变更时即时广播 ping，浏览器收到即对账——命令回车、mutation、agent 销毁
+ * 清理都是亚秒级可见）。轮询只兜两种情况：SSE 断连重试窗口期、不支持
+ * EventSource 的罕见环境，所以放宽到 15s 减小无谓流量。
+ * 倒计时本身走本地 1s ticker，两者都不依赖。
  */
-const POLL_MS = 3_000
+const POLL_MS = 15_000
 
 /**
  * Node half 界面语言的回传源：宿主没有 locale 服务（语言偏好只在浏览器侧），
@@ -216,10 +216,9 @@ interface WireLoop {
   paused?: boolean
 }
 
-/** 会话级轮询 hook：每 POLL_MS 拉取 Node half 路由（带当前语言回传），返回该会话的活动 loop。
- *  语言变化时依赖变化 → effect 重跑 → 立即再拉一次（语言翻转不滞后一个轮询周期）。
- *  返回的 refresh 供 mutation 后立即对账——pause/resume/edit 的可见效果
- *  不该等下一个 60s 轮询周期。 */
+/** 会话级状态 hook：SSE 推送为主（变更亚秒级可见），POLL_MS 轮询兜底；
+ *  返回该会话的活动 loop 与手动对账函数（mutation 后本地即时确认用）。
+ *  语言变化时依赖变化 → effect 重跑 → 立即再拉一次。 */
 function useSessionLoops(sessionId: string, language: string): readonly [WireLoop[], () => void] {
   const [loops, setLoops] = useState<WireLoop[]>([])
   const [nonce, setNonce] = useState(0)
@@ -238,7 +237,20 @@ function useSessionLoops(sessionId: string, language: string): readonly [WireLoo
     }
     void poll()
     const timer = setInterval(() => { void poll() }, POLL_MS)
-    return () => { alive = false; clearInterval(timer) }
+    // SSE 订阅：Node half 在任何 loop 变化时广播 ping，收到立即对账。
+    // EventSource 自带断线重连（retry: 2000 由服务端下发），无需手工管理。
+    let source: EventSource | undefined
+    try {
+      source = new EventSource(`${LOOPS_PATH}?events=1`)
+      source.addEventListener('change', () => { void poll() })
+    } catch {
+      // 极端环境无 EventSource：退回纯轮询（兜底间隔已覆盖）。
+    }
+    return () => {
+      alive = false
+      clearInterval(timer)
+      source?.close()
+    }
   }, [sessionId, language, nonce])
   const refresh = useCallback(() => { setNonce(n => n + 1) }, [])
   return [loops, refresh]

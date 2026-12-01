@@ -171,6 +171,23 @@ export function apply(ctx, config) {
     // loopId -> { id, agent, prompt, intervalMs, lastDeliveredAt, dispose }
     // 一个 agent 可同时持有多个 loop（loopId = `loop-<N>` 全局递增）。
     const loops = new Map()
+    /**
+     * 状态推送通道（SSE）：loop 集合的任何变化（start/stop/pause/resume/edit/
+     * agent 销毁清理）都即时广播一个轻量 ping，浏览器侧的 EventSource 收到后
+     * 立即对账（重拉 GET 快照）。轮询只作兜底——这是「为什么不是立刻更新」的
+     * 正解：状态变化的唯一来源在 Node half，推送比任何轮询周期都快且更省。
+     * 事件不带数据：避免两处序列化逻辑漂移，GET 快照是唯一事实源。
+     */
+    const sseClients = new Set()
+    const notifyLoopChange = () => {
+      for (const res of [...sseClients]) {
+        try {
+          res.write('event: change\ndata: {}\n\n')
+        } catch {
+          sseClients.delete(res)
+        }
+      }
+    }
     let loopSeq = 0
     // 设置快照（apply 的第二个参数 = 宿主校验后的条目 config；volatile 叶是实时
     // 引用，每次重读解引用取最新值，别缓存引用本身）。
@@ -256,6 +273,29 @@ export function apply(ctx, config) {
         try {
           const url = new URL(req.url ?? '/', 'http://dsh.internal')
           const method = (req.method ?? 'GET').toUpperCase()
+          // SSE 订阅端点（GET ?events=1）：长连接持有在 sseClients 里，任何
+          // loop 变更即时收到 ping。无鉴权差异（与快照路由同面），不携带数据。
+          if (method === 'GET' && url.searchParams.get('events') === '1') {
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache',
+              'connection': 'keep-alive',
+            })
+            res.write('retry: 2000\n\n')
+            sseClients.add(res)
+            req.on('close', () => { sseClients.delete(res) })
+            // 保持连接：30s 一次注释心跳，防中间代理静默断连后客户端不知。
+            const heartbeat = setInterval(() => {
+              try {
+                res.write(': hb\n\n')
+              } catch {
+                clearInterval(heartbeat)
+                sseClients.delete(res)
+              }
+            }, 30_000)
+            req.on('close', () => { clearInterval(heartbeat) })
+            return
+          }
           if (method === 'POST') {
             let body = ''
             for await (const chunk of req) body += String(chunk)
@@ -329,6 +369,7 @@ export function apply(ctx, config) {
               res.end(JSON.stringify({ ok: false, id, error: `unknown op: ${op}` }))
               return
             }
+            notifyLoopChange()
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
             res.end(JSON.stringify({ ok: true, id, op }))
             return
@@ -373,6 +414,7 @@ export function apply(ctx, config) {
       if (state === undefined) return false
       state.dispose()
       loops.delete(loopId)
+      notifyLoopChange()
       return true
     }
 
@@ -385,6 +427,7 @@ export function apply(ctx, config) {
         loops.delete(loopId)
         stopped += 1
       }
+      if (stopped > 0) notifyLoopChange()
       return stopped
     }
 
@@ -426,6 +469,7 @@ export function apply(ctx, config) {
       state.deliver = deliver
       state.dispose = ctx.interval(deliver, intervalMs)
       loops.set(id, state)
+      notifyLoopChange()
       // 命令路径（用户敲 /loop）：agent 此刻空闲，立即投递第一轮；
       // 工具路径（模型 turn 内 loop start）：agent 忙，deliver 会跳过，
       // 本轮结束后由 interval 接管——两种场景都正确。
