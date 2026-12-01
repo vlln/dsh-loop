@@ -59,8 +59,14 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Node half 只读活动 loop 路由（与 examples/loop/index.mjs 的 LOOPS_PATH 一致）。 */
 const LOOPS_PATH = '/plugins/dsh-loop/loops'
 
-/** 轮询间隔：状态条不需要亚秒刷新；60s 足够新（倒计时本地重算，不依赖轮询）。 */
-const POLL_MS = 60_000
+/**
+ * 轮询间隔：60s 的旧值带来两类真实故障——（1）用户在聊天框敲 `/loop` 后
+ * 状态条最长一分钟才出现，读作「命令没有挂成 loop」；（2）pause/resume/
+ * edit 的服务端状态与界面滞后严重。轮询是状态唯一来源（loop 无事件通道），
+ * 折衷取 3s：量级上无感（单行 JSON），状态滞后从「分钟级」降到「眨眼级」。
+ * 倒计时本身仍走本地 1s ticker，不依赖轮询。
+ */
+const POLL_MS = 3_000
 
 /**
  * Node half 界面语言的回传源：宿主没有 locale 服务（语言偏好只在浏览器侧），
