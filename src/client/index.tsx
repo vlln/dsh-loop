@@ -30,7 +30,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CSSProperties, ReactNode } from 'react'
 import {
-  IconCloseOutlineRegular, IconRefreshOutlineRegular, StateDot, Tooltip,
+  IconCloseOutlineRegular, IconRefreshOutlineRegular, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 // Context merges: slots/locale (runtime) reach this program through their
 // client entries.
@@ -221,6 +221,30 @@ function countdownTo(nextTickAt: number): number {
   return Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000))
 }
 
+/** 倒计时文本：秒数 <60s 显示精确秒，否则显示分钟近似（避免长间隔时的大数字刷屏）。 */
+function countdownTextOf(nextTickAt: number): string {
+  const seconds = countdownTo(nextTickAt)
+  if (seconds <= 0) return 'now'
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes}m${seconds % 60 > 0 ? `${seconds % 60}s` : ''}`
+  return `${Math.floor(minutes / 60)}h${minutes % 60}m`
+}
+
+/**
+ * 每秒滴答一次驱动倒计时重算。轮询周期是 60s，倒计时若只在轮询时重算会显示
+ * 陈旧秒数（最差滞后一分钟，看起来像「倒计时不动/循环不停」）；本地 1s ticker
+ * 只触发 React 重渲，不引入额外请求。
+ */
+function useTickSecond(): number {
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    const timer = setInterval(() => { setTick(n => n + 1) }, 1000)
+    return () => { clearInterval(timer) }
+  }, [])
+  return 0
+}
+
 // ── dock 卡片 chrome（规格来源：同槽官方邻居 GoalBar.module.css 的 `.bar`）──
 // 单循环 bar 与多循环折叠卡共用同一表面：无边框 + md 圆角 + elevation 阴影
 // （描边色走 `--dsw-elevation-stroke-color`）+ meta 面 + backdrop 模糊。
@@ -335,11 +359,15 @@ function BarIconButton(props: {
   )
 }
 
-/** 活动指示 glyph（官方 `.goalGlyph` 的位置与配色）：ongoing 像素点 + 循环 icon。 */
+/**
+ * 活动指示 glyph（对齐官方 `.goalGlyph`）：官方 GoalBar 的 glyph 只有一个
+ * 语义 icon（IconGoalOutlineRegular），没有 StateDot 叠放。旧版把 StateDot
+ * （活动像素点）与循环 icon 并排渲染，两个状态指示叠在一起读作「状态图标
+ * 重复」；循环语义本身已表达"进行中"，只保留循环 icon。
+ */
 function LoopGlyph(): ReactNode {
   return (
     <span style={GLYPH_STYLE}>
-      <StateDot state="ongoing" size={10} />
       <IconRefreshOutlineRegular size={14} />
     </span>
   )
@@ -354,23 +382,35 @@ export function LoopBar(
 ): ReactNode {
   const { t, session } = props
   const language = useRelayedLanguage()
-  const loops = useSessionLoops(session.sessionId, language)
+  const polledLoops = useSessionLoops(session.sessionId, language)
+  useTickSecond()
   const [inChat, setInChat] = useState(false)
   const [open, setOpen] = useState(false)
   const [stopping, setStopping] = useState<string | null>(null)
+  /** 乐观隐藏的 loop id：点关闭立即从状态条消失（旧版要等下一轮 60s 轮询
+   *  才消失，用户读作「关闭按钮无效」）；POST 失败时还原，轮询快照中出现
+   *  的新 id 不受影响。 */
+  const [hiddenIds, setHiddenIds] = useState<readonly string[]>([])
+  const loops = polledLoops.filter(loop => !hiddenIds.includes(loop.id))
 
-  /** 停止指定 loop（POST Node half 路由）；成功后轮询下一轮自然消失。 */
+  /** 停止指定 loop（POST Node half 路由）。点按即乐观隐藏；失败（网络或
+   *  404）从隐藏集还原，让状态条回来供重试。 */
   const stopLoop = useCallback(async (id: string): Promise<void> => {
     if (stopping !== null) return
     setStopping(id)
+    setHiddenIds(ids => (ids.includes(id) ? ids : [...ids, id]))
     try {
-      await fetch(LOOPS_PATH, {
+      const res = await fetch(LOOPS_PATH, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ id }),
       })
+      if (!res.ok) {
+        setHiddenIds(ids => ids.filter(x => x !== id))
+      }
     } catch {
-      // 网络错误：保持状态条，用户可重试。
+      // 网络错误：还原可见性，用户可重试。
+      setHiddenIds(ids => ids.filter(x => x !== id))
     } finally {
       setStopping(null)
     }
@@ -394,8 +434,7 @@ export function LoopBar(
   // 多 loop 折叠（参考 task-status）：单条直接显示；多条默认折叠为计数
   // header，点击展开列表。
   const bar = (loop: WireLoop): ReactNode => {
-    const countdown = countdownTo(loop.nextTickAt)
-    const countdownText = countdown > 0 ? `${countdown}s` : 'now'
+    const countdownText = countdownTextOf(loop.nextTickAt)
     return (
       <div key={loop.id} data-loop-bar="" style={{ ...CARD_CHROME, ...ROW_CHROME }}>
         <BarSurface />
@@ -477,12 +516,22 @@ export function LoopBar(
       {open && (
         <div style={{ maxHeight: 180, overflowY: 'auto', borderTop: '1px solid var(--dsw-alias-border-l1)', padding: '4px 0' }}>
           {loops.map(loop => (
-            <div key={loop.id} style={{ padding: '2px 12px', display: 'flex', alignItems: 'center', gap: 10 }}>
+            <div key={loop.id} style={{ padding: '2px 5px 2px 12px', display: 'flex', alignItems: 'center', gap: 10 }}>
               <span style={CAPTION_STYLE}>{loop.id}</span>
               <span style={OBJECTIVE_STYLE}>{loop.prompt}</span>
               <span style={CAPTION_STYLE}>
-                {loop.intervalText} · {t('next', { countdown: countdownTo(loop.nextTickAt) > 0 ? `${countdownTo(loop.nextTickAt)}s` : 'now' })}
+                {loop.intervalText} · {t('next', { countdown: countdownTextOf(loop.nextTickAt) })}
               </span>
+              {/* 展开列表的每行停止按钮：折叠 header 没有 stop 入口，旧版多循环
+                  场景唯一的关闭路径是命令行 —— 这也是「关闭按钮无法关 loop」的
+                  一个真实漏口。 */}
+              <BarIconButton
+                label={t('stop')}
+                disabled={stopping === loop.id}
+                onClick={() => { void stopLoop(loop.id) }}
+              >
+                <IconCloseOutlineRegular size={14} />
+              </BarIconButton>
             </div>
           ))}
         </div>

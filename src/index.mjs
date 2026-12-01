@@ -392,10 +392,26 @@ export function apply(ctx, config) {
           + 'or build-fix-test cycles. The model may adjust the interval or stop the loop '
           + 'each round, which is the self-paced mode.',
         parameters: {
-          action: { type: 'string', required: true },
-          prompt: { type: 'string' },
-          interval: { type: 'string' },
-          loop_id: { type: 'string' },
+          action: {
+            type: 'string',
+            required: true,
+            enum: ['start', 'stop', 'status', 'list'],
+            description: '"start" creates a new loop (multiple may run in parallel, start always adds one); '
+              + '"stop" stops the loop named by loop_id, or all loops of this session when loop_id is omitted; '
+              + '"status" and "list" are the same read-only listing of this session\'s active loops.',
+          },
+          prompt: {
+            type: 'string',
+            description: 'Required for "start": the instruction re-delivered every interval. Keep it self-contained — each delivery starts a fresh turn.',
+          },
+          interval: {
+            type: 'string',
+            description: 'Only for "start": delay between deliveries as a number plus unit suffix, e.g. "30s", "5m" (default unit is minutes), "1h", "2d". Defaults to "1m".',
+          },
+          loop_id: {
+            type: 'string',
+            description: 'Only for "stop": the exact loop id (loop-<N>) from a start result or a status/list output. Omit to stop every loop of this session.',
+          },
         },
         output: {
           schema: { type: 'string' },
