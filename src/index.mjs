@@ -259,20 +259,78 @@ export function apply(ctx, config) {
           if (method === 'POST') {
             let body = ''
             for await (const chunk of req) body += String(chunk)
-            let id = ''
+            let payload = {}
             try {
-              id = String((JSON.parse(body) ?? {}).id ?? '').trim()
+              payload = JSON.parse(body) ?? {}
             } catch {
-              // 非 JSON body → 视为空 id（下面 400）。
+              // 非 JSON body → 空 payload（下面按缺 id 400）。
             }
+            const id = String(payload.id ?? '').trim()
             if (id === '') {
               res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-              res.end(JSON.stringify({ error: 'stop needs a loop id' }))
+              res.end(JSON.stringify({ error: 'mutation needs a loop id' }))
               return
             }
-            const stopped = stopLoop(id)
-            res.writeHead(stopped ? 200 : 404, { 'content-type': 'application/json; charset=utf-8' })
-            res.end(JSON.stringify({ ok: stopped, id }))
+            // op：缺省 'stop'（向后兼容旧 client 的 {id} stop 语义）；
+            // pause/resume/edit 是 0.5 加法，对齐官方 goal bar 的三功能。
+            const op = String(payload.op ?? 'stop')
+            const state = loops.get(id)
+            if (state === undefined) {
+              res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ ok: false, id }))
+              return
+            }
+            if (op === 'stop') {
+              stopLoop(id)
+            } else if (op === 'pause') {
+              if (!state.paused) {
+                state.paused = true
+                // 暂停即冻结投递；计时器本体保留（resume 时按当前时刻重新计满
+                // 一个间隔），已跳过的 tick 不追投——与 goal 的 pause 语义一致
+                // （暂停期间不消耗轮次）。
+              }
+            } else if (op === 'resume') {
+              if (state.paused) {
+                state.paused = false
+                // 恢复即重锚基线：下一次投递在「现在 + 一个间隔」（立即投递
+                // 会打断用户可能的连续操作，与 /loop 启动语义不同——启动的
+                // 首轮是用户显式触发的）。
+                state.lastDeliveredAt = Date.now()
+              }
+            } else if (op === 'edit') {
+              let changed = false
+              if (typeof payload.prompt === 'string' && payload.prompt.trim() !== '') {
+                state.prompt = payload.prompt
+                changed = true
+              }
+              if (typeof payload.interval === 'string') {
+                const intervalMs = parseIntervalMs(payload.interval)
+                if (intervalMs === null) {
+                  res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+                  res.end(JSON.stringify({ ok: false, id, error: `unparsable interval: ${payload.interval}` }))
+                  return
+                }
+                if (intervalMs !== state.intervalMs) {
+                  state.dispose()
+                  state.intervalMs = intervalMs
+                  state.dispose = ctx.interval(state.deliver, intervalMs)
+                  // 改间隔重锚基线，避免沿用旧基线导致立即补投或长时间空窗。
+                  state.lastDeliveredAt = Date.now()
+                }
+                changed = true
+              }
+              if (!changed) {
+                res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+                res.end(JSON.stringify({ ok: false, id, error: 'edit needs a prompt or an interval' }))
+                return
+              }
+            } else {
+              res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ ok: false, id, error: `unknown op: ${op}` }))
+              return
+            }
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ ok: true, id, op }))
             return
           }
           const sessionId = url.searchParams.get('sessionId') ?? ''
@@ -295,6 +353,7 @@ export function apply(ctx, config) {
               intervalMs: state.intervalMs,
               intervalText: formatInterval(state.intervalMs),
               nextTickAt: nextTick,
+              paused: state.paused === true,
             })
           }
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
@@ -342,9 +401,12 @@ export function apply(ctx, config) {
         prompt,
         intervalMs,
         lastDeliveredAt: undefined,
+        paused: false,
         dispose: undefined,
+        deliver: undefined,
       }
-      // 每 tick：agent 已销毁则停止；忙则跳过本轮（不堆积 inbox）；
+      // 每 tick：agent 已销毁则停止；忙则跳过本轮（不堆积 inbox）；暂停则
+      // 冻结（goal 同款 pause 语义：轮次在暂停期间不消耗，恢复后重锚基线）。
       // 空闲则 followup 投递 prompt。setInterval 语义是首个 tick 要等
       // 一个完整间隔，所以启动时立即补投第一轮（对齐 Claude Code /loop
       // "立即开始 + 周期重复"），之后由 interval 周期投递。
@@ -353,6 +415,7 @@ export function apply(ctx, config) {
           stopLoop(id)
           return
         }
+        if (state.paused) return
         if (agent.status !== 'idle') return
         state.lastDeliveredAt = Date.now()
         agent.followup(createUserMessage({
@@ -360,6 +423,7 @@ export function apply(ctx, config) {
           source: { kind: LOOP_SOURCE_KIND },
         }))
       }
+      state.deliver = deliver
       state.dispose = ctx.interval(deliver, intervalMs)
       loops.set(id, state)
       // 命令路径（用户敲 /loop）：agent 此刻空闲，立即投递第一轮；

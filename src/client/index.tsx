@@ -30,7 +30,9 @@ import { useCallback, useEffect, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CSSProperties, ReactNode } from 'react'
 import {
-  IconCloseOutlineRegular, IconRefreshOutlineRegular, Tooltip,
+  IconCheckOutlineRegular, IconCloseOutlineRegular, IconEditOutlineRegular,
+  IconPauseOutlineRegular, IconPlayOutlineRegular, IconRefreshOutlineRegular,
+  IconTrashOutlineRegular, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 // Context merges: slots/locale (runtime) reach this program through their
 // client entries.
@@ -95,22 +97,36 @@ function useRelayedLanguage(): string {
 const NS = 'loop'
 const zh = {
   'active': '循环中',
+  'paused': '已暂停',
   'next': '下次 {countdown}',
   'loops.running': '{count} 个循环运行中',
   'open': '展开',
   'close': '收起',
   'stop': '停止循环',
+  'edit': '编辑',
+  'pause': '暂停',
+  'resume': '恢复',
+  'save': '保存',
+  'cancel': '取消',
+  'edit.interval': '间隔',
   'cmd.label': '循环',
 } satisfies Record<string, string>
 /** Loop namespace key union. */
 type LoopKey = keyof typeof zh
 const en = {
   'active': 'Looping',
+  'paused': 'Paused',
   'next': 'next {countdown}',
   'loops.running': '{count} loop(s) running',
   'open': 'Expand',
   'close': 'Collapse',
   'stop': 'Stop loop',
+  'edit': 'Edit',
+  'pause': 'Pause',
+  'resume': 'Resume',
+  'save': 'Save',
+  'cancel': 'Cancel',
+  'edit.interval': 'interval',
   'cmd.label': 'Loop',
 } satisfies Record<string, string>
 
@@ -190,12 +206,17 @@ interface WireLoop {
   intervalMs: number
   intervalText: string
   nextTickAt: number
+  /** 0.5 加法：暂停状态（老 Node half 无此字段，按 false 处理）。 */
+  paused?: boolean
 }
 
 /** 会话级轮询 hook：每 POLL_MS 拉取 Node half 路由（带当前语言回传），返回该会话的活动 loop。
- *  语言变化时依赖变化 → effect 重跑 → 立即再拉一次（语言翻转不滞后一个轮询周期）。 */
-function useSessionLoops(sessionId: string, language: string): WireLoop[] {
+ *  语言变化时依赖变化 → effect 重跑 → 立即再拉一次（语言翻转不滞后一个轮询周期）。
+ *  返回的 refresh 供 mutation 后立即对账——pause/resume/edit 的可见效果
+ *  不该等下一个 60s 轮询周期。 */
+function useSessionLoops(sessionId: string, language: string): readonly [WireLoop[], () => void] {
   const [loops, setLoops] = useState<WireLoop[]>([])
+  const [nonce, setNonce] = useState(0)
   useEffect(() => {
     let alive = true
     const poll = async (): Promise<void> => {
@@ -212,8 +233,9 @@ function useSessionLoops(sessionId: string, language: string): WireLoop[] {
     void poll()
     const timer = setInterval(() => { void poll() }, POLL_MS)
     return () => { alive = false; clearInterval(timer) }
-  }, [sessionId, language])
-  return loops
+  }, [sessionId, language, nonce])
+  const refresh = useCallback(() => { setNonce(n => n + 1) }, [])
+  return [loops, refresh]
 }
 
 /** 下一次 tick 倒计时（秒）；已过则显示 0。 */
@@ -298,7 +320,8 @@ const LOOP_ID_STYLE = {
   marginLeft: 6, fontSize: 11, fontWeight: 400, color: 'var(--dsw-alias-label-caption)',
 } as CSSProperties
 const ACTIONS_STYLE = {
-  display: 'flex', flex: 'none', alignItems: 'center', gap: 10,
+  // 官方 `.actions` 的按钮间隙是 8px（goal/task-status 同族），不是行内 10px。
+  display: 'flex', flex: 'none', alignItems: 'center', gap: 8,
 } as CSSProperties
 
 /**
@@ -382,39 +405,68 @@ export function LoopBar(
 ): ReactNode {
   const { t, session } = props
   const language = useRelayedLanguage()
-  const polledLoops = useSessionLoops(session.sessionId, language)
+  const [polledLoops, refresh] = useSessionLoops(session.sessionId, language)
   useTickSecond()
   const [inChat, setInChat] = useState(false)
   const [open, setOpen] = useState(false)
-  const [stopping, setStopping] = useState<string | null>(null)
-  /** 乐观隐藏的 loop id：点关闭立即从状态条消失（旧版要等下一轮 60s 轮询
+  const [pendingId, setPendingId] = useState<string | null>(null)
+  /** 编辑中的 loop id 与草稿（goal 同款：编辑时 bar 换成行内表单）。 */
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [draftPrompt, setDraftPrompt] = useState('')
+  const [draftInterval, setDraftInterval] = useState('')
+  /** 乐观隐藏的 loop id：点删除立即从状态条消失（旧版要等下一轮 60s 轮询
    *  才消失，用户读作「关闭按钮无效」）；POST 失败时还原，轮询快照中出现
    *  的新 id 不受影响。 */
   const [hiddenIds, setHiddenIds] = useState<readonly string[]>([])
   const loops = polledLoops.filter(loop => !hiddenIds.includes(loop.id))
 
-  /** 停止指定 loop（POST Node half 路由）。点按即乐观隐藏；失败（网络或
-   *  404）从隐藏集还原，让状态条回来供重试。 */
-  const stopLoop = useCallback(async (id: string): Promise<void> => {
-    if (stopping !== null) return
-    setStopping(id)
-    setHiddenIds(ids => (ids.includes(id) ? ids : [...ids, id]))
+  /** 统一 mutation 通道（goal 的 runAction 对应物）：串行提交、完成后立即
+   *  对账（不等 60s 轮询）、失败由调用方决定还原。返回是否 2xx。 */
+  const mutateLoop = useCallback(async (id: string, payload: Record<string, unknown>): Promise<boolean> => {
+    if (pendingId !== null) return false
+    setPendingId(id)
     try {
       const res = await fetch(LOOPS_PATH, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id }),
+        body: JSON.stringify({ id, ...payload }),
       })
-      if (!res.ok) {
-        setHiddenIds(ids => ids.filter(x => x !== id))
+      if (res.ok) {
+        refresh()
+        return true
       }
+      return false
     } catch {
-      // 网络错误：还原可见性，用户可重试。
-      setHiddenIds(ids => ids.filter(x => x !== id))
+      return false
     } finally {
-      setStopping(null)
+      setPendingId(null)
     }
-  }, [stopping])
+  }, [pendingId, refresh])
+
+  /** 删除指定 loop：点按即乐观隐藏；失败（网络或 404）从隐藏集还原。 */
+  const deleteLoop = useCallback(async (id: string): Promise<void> => {
+    setHiddenIds(ids => (ids.includes(id) ? ids : [...ids, id]))
+    const ok = await mutateLoop(id, { op: 'stop' })
+    if (!ok) setHiddenIds(ids => ids.filter(x => x !== id))
+  }, [mutateLoop])
+
+  const pauseLoop = useCallback((id: string): void => { void mutateLoop(id, { op: 'pause' }) }, [mutateLoop])
+  const resumeLoop = useCallback((id: string): void => { void mutateLoop(id, { op: 'resume' }) }, [mutateLoop])
+
+  /** 提交编辑：prompt 非空才写；interval 非空才写（空 = 不改间隔）。 */
+  const saveEdit = useCallback(async (id: string): Promise<void> => {
+    const payload: Record<string, unknown> = { op: 'edit' }
+    const prompt = draftPrompt.trim()
+    const interval = draftInterval.trim()
+    if (prompt !== '') payload.prompt = prompt
+    if (interval !== '') payload.interval = interval
+    if (prompt === '' && interval === '') {
+      setEditingId(null)
+      return
+    }
+    const ok = await mutateLoop(id, payload)
+    if (ok) setEditingId(null)
+  }, [draftPrompt, draftInterval, mutateLoop])
 
   // 对话页探针：flow 列存在性（navbar/task-status 同信号）。body 级 observer
   // 只跑 querySelector，回调轻量；view 切换（flow 移除/重建）都触发。
@@ -431,34 +483,119 @@ export function LoopBar(
   if (!inChat) return null
   if (loops.length === 0) return null
 
-  // 多 loop 折叠（参考 task-status）：单条直接显示；多条默认折叠为计数
-  // header，点击展开列表。
+  // 行内编辑表单（goal `.editBar` 对应物）：同一卡片换成编辑态——prompt
+  // 输入 + 间隔输入 + 保存/取消。高度自适应（min-height 36），对齐 goal 的
+  // 「编辑不离开 dock 条」原则。
+  const editBar = (loop: WireLoop): ReactNode => (
+    <div key={loop.id} data-loop-bar="" data-loop-editing=""
+      style={{ ...CARD_CHROME, ...ROW_CHROME, height: 'auto', minHeight: 36, alignItems: 'center' }}>
+      <BarSurface />
+      <LoopGlyph />
+      <input
+        // prompt 草稿（主输入）
+        aria-label="prompt"
+        value={draftPrompt}
+        autoFocus
+        onChange={(e) => { setDraftPrompt(e.currentTarget.value) }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') void saveEdit(loop.id)
+          if (e.key === 'Escape') setEditingId(null)
+        }}
+        style={{
+          flex: 1, minWidth: 0, fontSize: 13, lineHeight: '20px',
+          color: 'var(--dsw-alias-label-primary)', background: 'transparent',
+          border: 'none', outline: 'none', padding: '2px 0',
+        }}
+      />
+      <input
+        // 间隔草稿（窄输入，空 = 不改）
+        aria-label={t('edit.interval')}
+        placeholder={loop.intervalText}
+        value={draftInterval}
+        onChange={(e) => { setDraftInterval(e.currentTarget.value) }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') void saveEdit(loop.id)
+          if (e.key === 'Escape') setEditingId(null)
+        }}
+        style={{
+          flex: 'none', width: 52, fontSize: 12, lineHeight: '20px', textAlign: 'center',
+          color: 'var(--dsw-alias-label-primary)', background: 'transparent',
+          border: 'none', outline: 'none', padding: '2px 0',
+          borderLeft: '1px solid var(--dsw-alias-border-l1)',
+        }}
+      />
+      <span style={ACTIONS_STYLE}>
+        <BarIconButton label={t('save')} disabled={pendingId === loop.id} onClick={() => { void saveEdit(loop.id) }}>
+          <IconCheckOutlineRegular size={14} />
+        </BarIconButton>
+        <BarIconButton label={t('cancel')} disabled={pendingId === loop.id} onClick={() => { setEditingId(null) }}>
+          <IconCloseOutlineRegular size={14} />
+        </BarIconButton>
+      </span>
+    </div>
+  )
+
+  // 标准行（goal `.bar` 对应物）：glyph + 状态标签 + prompt + 间隔/倒计时 +
+  // 三动作（编辑/删除/暂停|恢复，与官方 goal bar 的按钮顺序一致）。
   const bar = (loop: WireLoop): ReactNode => {
-    const countdownText = countdownTextOf(loop.nextTickAt)
+    if (editingId === loop.id) return editBar(loop)
+    const paused = loop.paused === true
+    const caption = paused
+      ? loop.intervalText
+      : `${loop.intervalText} · ${t('next', { countdown: countdownTextOf(loop.nextTickAt) })}`
     return (
       <div key={loop.id} data-loop-bar="" style={{ ...CARD_CHROME, ...ROW_CHROME }}>
         <BarSurface />
         <LoopGlyph />
-        {/* 状态标签（13/24 medium，官方 `.label`）+ loop id */}
+        {/* 状态标签（13/24 medium，官方 `.label`）+ loop id；paused 对齐 goal
+            的 phase.paused 标签语义。 */}
         <span style={LABEL_STYLE}>
-          {t('active')}
+          {paused ? t('paused') : t('active')}
           <span style={LOOP_ID_STYLE}>{loop.id}</span>
         </span>
         {/* prompt：主文本（官方 `.objective`），省略号截断 */}
         <span style={OBJECTIVE_STYLE}>{loop.prompt}</span>
-        {/* 间隔 + 倒计时（goal 无此段，沿用本插件 caption 节奏） */}
-        <span style={CAPTION_STYLE}>
-          {loop.intervalText} · {t('next', { countdown: countdownText })}
-        </span>
-        {/* 停止按钮：官方 `.actions` + `.iconBtn` */}
+        {/* 间隔 + 倒计时（goal 无此段，沿用本插件 caption 节奏）；暂停时只显示间隔。 */}
+        <span style={CAPTION_STYLE}>{caption}</span>
+        {/* 官方 `.actions`：编辑 / 删除 / 暂停|恢复（goal 同款顺序与 8px 间隙）。 */}
         <span style={ACTIONS_STYLE}>
           <BarIconButton
-            label={t('stop')}
-            disabled={stopping === loop.id}
-            onClick={() => { void stopLoop(loop.id) }}
+            label={t('edit')}
+            disabled={pendingId === loop.id}
+            onClick={() => {
+              setDraftPrompt(loop.prompt)
+              setDraftInterval('')
+              setEditingId(loop.id)
+            }}
           >
-            <IconCloseOutlineRegular size={14} />
+            <IconEditOutlineRegular size={14} />
           </BarIconButton>
+          <BarIconButton
+            label={t('stop')}
+            disabled={pendingId === loop.id}
+            onClick={() => { void deleteLoop(loop.id) }}
+          >
+            <IconTrashOutlineRegular size={14} />
+          </BarIconButton>
+          {paused
+            ? (
+              <BarIconButton
+                label={t('resume')}
+                disabled={pendingId === loop.id}
+                onClick={() => { resumeLoop(loop.id) }}
+              >
+                <IconPlayOutlineRegular size={14} />
+              </BarIconButton>
+            )
+            : (
+              <BarIconButton
+                label={t('pause')}
+                disabled={pendingId === loop.id}
+                onClick={() => { pauseLoop(loop.id) }}
+              >
+                <IconPauseOutlineRegular size={14} />
+              </BarIconButton>
+            )}
         </span>
       </div>
     )
@@ -481,6 +618,22 @@ export function LoopBar(
 
   // 多条：折叠为计数 header（与单循环 bar 同一 chrome；展开区同一表面，
   // overflow:hidden 让列表被卡片圆角裁切，分隔线走同族 border token）。
+  // 编辑态优先：整张卡换成该 loop 的行内编辑表单（goal 同款「编辑不离开
+  // dock 条」，且避免在 cramped 的列表行里塞表单）。
+  const editingLoop = editingId !== null ? loops.find(loop => loop.id === editingId) : undefined
+  if (editingLoop !== undefined) {
+    return (
+      <div data-loop-dock="" style={{
+        boxSizing: 'border-box',
+        width: `calc(100% - 2 * ${SIDE_CLEARANCE} - 4 * ${DOCK_INSET})`,
+        maxWidth: `calc(${CARD_MAX} - 4 * ${DOCK_INSET})`,
+        margin: '0 auto',
+      }}>
+        {editBar(editingLoop)}
+      </div>
+    )
+  }
+
   const card = (body: ReactNode): ReactNode => (
     <div
       data-loop-dock=""
@@ -520,18 +673,50 @@ export function LoopBar(
               <span style={CAPTION_STYLE}>{loop.id}</span>
               <span style={OBJECTIVE_STYLE}>{loop.prompt}</span>
               <span style={CAPTION_STYLE}>
-                {loop.intervalText} · {t('next', { countdown: countdownTextOf(loop.nextTickAt) })}
+                {loop.paused === true
+                  ? `${loop.intervalText} · ${t('paused')}`
+                  : `${loop.intervalText} · ${t('next', { countdown: countdownTextOf(loop.nextTickAt) })}`}
               </span>
-              {/* 展开列表的每行停止按钮：折叠 header 没有 stop 入口，旧版多循环
-                  场景唯一的关闭路径是命令行 —— 这也是「关闭按钮无法关 loop」的
-                  一个真实漏口。 */}
+              {/* 展开列表行：同标准行三动作（编辑在展开列表里收起该行编辑态较
+                  重，故编辑入口仍提供——点击后单循环视图接管编辑表单；简化：
+                  多循环行只提供 删除/暂停|恢复 + 编辑打开单条编辑）。 */}
+              <BarIconButton
+                label={t('edit')}
+                disabled={pendingId === loop.id}
+                onClick={() => {
+                  setDraftPrompt(loop.prompt)
+                  setDraftInterval('')
+                  setEditingId(loop.id)
+                }}
+              >
+                <IconEditOutlineRegular size={14} />
+              </BarIconButton>
               <BarIconButton
                 label={t('stop')}
-                disabled={stopping === loop.id}
-                onClick={() => { void stopLoop(loop.id) }}
+                disabled={pendingId === loop.id}
+                onClick={() => { void deleteLoop(loop.id) }}
               >
-                <IconCloseOutlineRegular size={14} />
+                <IconTrashOutlineRegular size={14} />
               </BarIconButton>
+              {loop.paused === true
+                ? (
+                  <BarIconButton
+                    label={t('resume')}
+                    disabled={pendingId === loop.id}
+                    onClick={() => { resumeLoop(loop.id) }}
+                  >
+                    <IconPlayOutlineRegular size={14} />
+                  </BarIconButton>
+                )
+                : (
+                  <BarIconButton
+                    label={t('pause')}
+                    disabled={pendingId === loop.id}
+                    onClick={() => { pauseLoop(loop.id) }}
+                  >
+                    <IconPauseOutlineRegular size={14} />
+                  </BarIconButton>
+                )}
             </div>
           ))}
         </div>
