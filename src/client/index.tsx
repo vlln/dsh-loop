@@ -1,9 +1,10 @@
 // vlln/loop 浏览器端 half：对话页输入框上方的活动循环状态条 + 插件包页配置卡片。
 // 状态条经 `conversation.input.dock`（list 槽，与 queue/todo/goal/task-status 同一
-// 官方槽家族）注册。Node half 注册只读状态路由，本组件按 POLL_MS 轮询并只渲染
-// 当前会话（agentId === session.sessionId）的活动 loop；轮询同时带 ctx.locale 的
-// 当前语言（`?lang=`）——宿主没有 locale 服务，Node half 的用户可见文案靠这条
-// 回传选语言（见 relayLanguage）。
+// 官方槽家族）注册。状态读取走框架内建的**会话投影通道**——dock 槽是 session
+// scope，官方 standard kit 直接把 `useProjection` 注入组件 props，与官方 goal bar
+// 完全同构：宿主折叠 `plugin:loop/change` 会话事件后经会话通道推给浏览器，**零轮询、
+// 零 SSE、零额外网络往返**，变更即时可见。HTTP 只剩写通道（mutation POST）与
+// 语言回传（`?lang=`，宿主没有 locale 服务，Node half 的用户可见文案靠它选语言）。
 //
 // 视觉对齐官方 GoalBar（同槽邻居 `dsh-client-ui-goal` 的 GoalBar.module.css 的
 // `.bar`）：无边框 + `--dsw-radius-md` 圆角 + 36px 行高 + `--dsw-elevation-panel`
@@ -56,24 +57,15 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   }
 }
 
-/** Node half 只读活动 loop 路由（与 examples/loop/index.mjs 的 LOOPS_PATH 一致）。 */
+/** Node half 的 mutation/语言回传路由（与 index.mjs 的 LOOPS_PATH 一致）。 */
 const LOOPS_PATH = '/plugins/dsh-loop/loops'
 
 /**
- * 兜底轮询间隔：主通道是 SSE（`?events=1` 长连接，Node half 在任何 loop
- * 变更时即时广播 ping，浏览器收到即对账——命令回车、mutation、agent 销毁
- * 清理都是亚秒级可见）。轮询只兜两种情况：SSE 断连重试窗口期、不支持
- * EventSource 的罕见环境，所以放宽到 15s 减小无谓流量。
- * 倒计时本身走本地 1s ticker，两者都不依赖。
- */
-const POLL_MS = 15_000
-
-/**
  * Node half 界面语言的回传源：宿主没有 locale 服务（语言偏好只在浏览器侧），
- * Node half 的用户可见文案（命令面板 description、命令回执）靠本 half 在既有的
- * /loops 轮询上带 `?lang=` 得知。取值来自 ctx.locale 快照的 active；白名单外的
+ * Node half 的用户可见文案（命令面板 description、命令回执）靠本 half 在
+ * `?lang=` 上回传得知。取值来自 ctx.locale 快照的 active；白名单外的
  * 语言（如语言包新增的 id）按 'en' 回传，Node half 侧另有同样的白名单兜底。
- * 语言变化即通知订阅者就地重发一次轮询（不等下一个 POLL_MS 周期，也不新增轮询）。
+ * 语言变化即一次性 GET 回传（不再是轮询——投影通道接管了全部状态读取）。
  */
 const RELAYED_LANGUAGES = ['zh', 'en']
 const DEFAULT_UI_LANGUAGE = 'en'
@@ -88,7 +80,7 @@ function relayLanguage(active: string): void {
   for (const listener of languageListeners) listener()
 }
 
-/** 订阅回传语言：语言变化时重渲（轮询 effect 依赖它，随即便地重发一次）。 */
+/** 订阅回传语言：语言变化时重渲，并就地重发一次语言回传。 */
 function useRelayedLanguage(): string {
   const [language, setLanguage] = useState(relayedLanguage)
   useEffect(() => {
@@ -204,56 +196,23 @@ const SIDE_CLEARANCE = 'var(--dsh-composer-side-clearance, 16px)'
 const DOCK_INSET = 'var(--dsh-composer-dock-inset, 8px)'
 const CARD_MAX = 'var(--dsh-composer-card-max-width, 780px)'
 
-/** Node half 返回的 wire loop 视图（agentId 即宿主 session id）。 */
-interface WireLoop {
+/** `loop` 投影的 wire 行（与 index.mjs 的 projectionRowOf 完全一致）。 */
+interface ProjectionLoop {
   id: string
-  agentId: string
   prompt: string
   intervalMs: number
-  intervalText: string
-  nextTickAt: number
-  /** 0.5 加法：暂停状态（老 Node half 无此字段，按 false 处理）。 */
-  paused?: boolean
+  paused: boolean
+  createdAt: number
+  lastDeliveredAt: number
 }
 
-/** 会话级状态 hook：SSE 推送为主（变更亚秒级可见），POLL_MS 轮询兜底；
- *  返回该会话的活动 loop 与手动对账函数（mutation 后本地即时确认用）。
- *  语言变化时依赖变化 → effect 重跑 → 立即再拉一次。 */
-function useSessionLoops(sessionId: string, language: string): readonly [WireLoop[], () => void] {
-  const [loops, setLoops] = useState<WireLoop[]>([])
-  const [nonce, setNonce] = useState(0)
-  useEffect(() => {
-    let alive = true
-    const poll = async (): Promise<void> => {
-      try {
-        const query = `sessionId=${encodeURIComponent(sessionId)}&lang=${encodeURIComponent(language)}`
-        const res = await fetch(`${LOOPS_PATH}?${query}`, { headers: { accept: 'application/json' } })
-        if (!res.ok) return
-        const data = (await res.json()) as { loops?: WireLoop[] }
-        if (alive && Array.isArray(data.loops)) setLoops(data.loops)
-      } catch {
-        // 瞬态网络错误：保持上一帧，下轮重试。
-      }
-    }
-    void poll()
-    const timer = setInterval(() => { void poll() }, POLL_MS)
-    // SSE 订阅：Node half 在任何 loop 变化时广播 ping，收到立即对账。
-    // EventSource 自带断线重连（retry: 2000 由服务端下发），无需手工管理。
-    let source: EventSource | undefined
-    try {
-      source = new EventSource(`${LOOPS_PATH}?events=1`)
-      source.addEventListener('change', () => { void poll() })
-    } catch {
-      // 极端环境无 EventSource：退回纯轮询（兜底间隔已覆盖）。
-    }
-    return () => {
-      alive = false
-      clearInterval(timer)
-      source?.close()
-    }
-  }, [sessionId, language, nonce])
-  const refresh = useCallback(() => { setNonce(n => n + 1) }, [])
-  return [loops, refresh]
+/** 人类可读间隔（与 Node half formatInterval 同规则；client 本地排版用）。 */
+function formatIntervalText(ms: number): string {
+  const minutes = ms / 60000
+  if (minutes >= 1440) return `${minutes / 1440}d`
+  if (minutes >= 60) return `${minutes / 60}h`
+  if (minutes >= 1) return `${minutes}m`
+  return `${ms / 1000}s`
 }
 
 /** 下一次 tick 倒计时（秒）；已过则显示 0。 */
@@ -272,7 +231,7 @@ function countdownTextOf(nextTickAt: number): string {
 }
 
 /**
- * 每秒滴答一次驱动倒计时重算。轮询周期是 60s，倒计时若只在轮询时重算会显示
+ * 每秒滴答一次驱动倒计时重算。倒计时若只在投影帧到达时重算会显示
  * 陈旧秒数（最差滞后一分钟，看起来像「倒计时不动/循环不停」）；本地 1s ticker
  * 只触发 React 重渲，不引入额外请求。
  */
@@ -414,16 +373,29 @@ function LoopGlyph(): ReactNode {
   )
 }
 
+/** 语言回传：只在语言变化时发一次轻量 GET（不再轮询状态）。 */
+function useLanguageRelay(language: string): void {
+  useEffect(() => {
+    void fetch(`${LOOPS_PATH}?lang=${encodeURIComponent(language)}`).catch(() => {})
+  }, [language])
+}
+
 /**
  * 对话页输入框上方的活动循环状态条：仅 Chat 视图显示（`[data-chat-flow=""]`
- * 探针），轮询该会话活动 loop。有则单行展示（官方 dock 卡片视觉）；无则 null。
+ * 探针）。状态读取走框架内建投影通道（`useProjection('loop')`，与官方 goal
+ * bar 完全同构），有则单行展示（官方 dock 卡片视觉）；无则 null。
  */
 export function LoopBar(
   props: PropsRuntime<'conversation.input.dock'> & PropsLocale<'loop'>,
 ): ReactNode {
-  const { t, session } = props
+  const { t } = props
   const language = useRelayedLanguage()
-  const [polledLoops, refresh] = useSessionLoops(session.sessionId, language)
+  useLanguageRelay(language)
+  // useProjection 由官方 ui-session 的 SessionStandardProps 注入本槽的每个
+  // 组件（dock 是 session scope 槽）。宿主折叠 loop/change 事件后经会话通道
+  // 推送新视图——mutation 的可见性不再依赖任何插件自有网络通道。
+  const useProjection = (props as unknown as { useProjection: (key: string) => unknown }).useProjection
+  const projected = useProjection('loop') as readonly ProjectionLoop[] | null | undefined
   useTickSecond()
   const [inChat, setInChat] = useState(false)
   const [open, setOpen] = useState(false)
@@ -432,14 +404,12 @@ export function LoopBar(
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draftPrompt, setDraftPrompt] = useState('')
   const [draftInterval, setDraftInterval] = useState('')
-  /** 乐观隐藏的 loop id：点删除立即从状态条消失（旧版要等下一轮 60s 轮询
-   *  才消失，用户读作「关闭按钮无效」）；POST 失败时还原，轮询快照中出现
-   *  的新 id 不受影响。 */
+  /** 乐观隐藏的 loop id：点删除立即从状态条消失；POST 失败时还原。 */
   const [hiddenIds, setHiddenIds] = useState<readonly string[]>([])
-  const loops = polledLoops.filter(loop => !hiddenIds.includes(loop.id))
+  const loops = (projected ?? []).filter(loop => !hiddenIds.includes(loop.id))
 
-  /** 统一 mutation 通道（goal 的 runAction 对应物）：串行提交、完成后立即
-   *  对账（不等 60s 轮询）、失败由调用方决定还原。返回是否 2xx。 */
+  /** 统一 mutation 通道（goal 的 runAction 对应物）：串行提交、失败由调用方
+   *  决定还原。读侧无需手动对账——宿主提交 loop/change 后投影帧自动到达。 */
   const mutateLoop = useCallback(async (id: string, payload: Record<string, unknown>): Promise<boolean> => {
     if (pendingId !== null) return false
     setPendingId(id)
@@ -449,17 +419,13 @@ export function LoopBar(
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ id, ...payload }),
       })
-      if (res.ok) {
-        refresh()
-        return true
-      }
-      return false
+      return res.ok
     } catch {
       return false
     } finally {
       setPendingId(null)
     }
-  }, [pendingId, refresh])
+  }, [pendingId])
 
   /** 删除指定 loop：点按即乐观隐藏；失败（网络或 404）从隐藏集还原。 */
   const deleteLoop = useCallback(async (id: string): Promise<void> => {
@@ -504,7 +470,7 @@ export function LoopBar(
   // 行内编辑表单（goal `.editBar` 对应物）：同一卡片换成编辑态——prompt
   // 输入 + 间隔输入 + 保存/取消。高度自适应（min-height 36），对齐 goal 的
   // 「编辑不离开 dock 条」原则。
-  const editBar = (loop: WireLoop): ReactNode => (
+  const editBar = (loop: ProjectionLoop): ReactNode => (
     <div key={loop.id} data-loop-bar="" data-loop-editing=""
       style={{ ...CARD_CHROME, ...ROW_CHROME, height: 'auto', minHeight: 36, alignItems: 'center' }}>
       <BarSurface />
@@ -528,7 +494,7 @@ export function LoopBar(
       <input
         // 间隔草稿（窄输入，空 = 不改）
         aria-label={t('edit.interval')}
-        placeholder={loop.intervalText}
+        placeholder={formatIntervalText(loop.intervalMs)}
         value={draftInterval}
         onChange={(e) => { setDraftInterval(e.currentTarget.value) }}
         onKeyDown={(e) => {
@@ -555,12 +521,12 @@ export function LoopBar(
 
   // 标准行（goal `.bar` 对应物）：glyph + 状态标签 + prompt + 间隔/倒计时 +
   // 三动作（编辑/删除/暂停|恢复，与官方 goal bar 的按钮顺序一致）。
-  const bar = (loop: WireLoop): ReactNode => {
+  const bar = (loop: ProjectionLoop): ReactNode => {
     if (editingId === loop.id) return editBar(loop)
     const paused = loop.paused === true
     const caption = paused
-      ? loop.intervalText
-      : `${loop.intervalText} · ${t('next', { countdown: countdownTextOf(loop.nextTickAt) })}`
+      ? formatIntervalText(loop.intervalMs)
+      : `${formatIntervalText(loop.intervalMs)} · ${t('next', { countdown: countdownTextOf(loop.lastDeliveredAt + loop.intervalMs) })}`
     return (
       <div key={loop.id} data-loop-bar="" style={{ ...CARD_CHROME, ...ROW_CHROME }}>
         <BarSurface />
@@ -692,8 +658,8 @@ export function LoopBar(
               <span style={OBJECTIVE_STYLE}>{loop.prompt}</span>
               <span style={CAPTION_STYLE}>
                 {loop.paused === true
-                  ? `${loop.intervalText} · ${t('paused')}`
-                  : `${loop.intervalText} · ${t('next', { countdown: countdownTextOf(loop.nextTickAt) })}`}
+                  ? `${formatIntervalText(loop.intervalMs)} · ${t('paused')}`
+                  : `${formatIntervalText(loop.intervalMs)} · ${t('next', { countdown: countdownTextOf(loop.lastDeliveredAt + loop.intervalMs) })}`}
               </span>
               {/* 展开列表行：同标准行三动作（编辑在展开列表里收起该行编辑态较
                   重，故编辑入口仍提供——点击后单循环视图接管编辑表单；简化：
@@ -1137,7 +1103,7 @@ export function apply(ctx: Context): void {
   // 现取即可跟随语言切换（与组件内的 props.t 同一份字典）。
   const t = ctx.locale.bind(NS)
   // 语言回传：把 ctx.locale 的当前 active 记进回传源（见 relayLanguage）。语言翻转时
-  // 通知已挂载的轮询就地重发一次，Node half 的用户可见文案随之下一次回执即切语言。
+  // 通知已挂载的语言回传 effect 就地重发一次，Node half 的用户可见文案随之切语言。
   ctx.effect(() => {
     const relay = (): void => { relayLanguage(ctx.locale.getSnapshot().active) }
     relay()

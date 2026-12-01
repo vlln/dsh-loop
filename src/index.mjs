@@ -3,14 +3,23 @@
 // 同机制）。对齐 Claude Code 的 /loop 语义：固定间隔 / 自调节（模型每轮
 // 可用工具调整或停止）/ 内置维护 prompt。
 //
-// 边界：会话作用域——循环活在当前 harness 进程，随进程退出消失，不跨重启
-// 持久化（与 Claude Code /loop 一致）。client half 经 conversation.input.dock
-// 槽显示活动 loop 状态条（与官方 goal / task-status 同一 dock 家族），数据
-// 由本文件注册的只读路由提供，该路由同时承载浏览器侧语言回传（`?lang=`，
-// 供本文件的用户可见文案选语言，见 COMMAND_COPY）。
+// 状态架构（0.7，对齐官方 goal 的数据平面）：
+// - loop 的权威状态写在**会话日志**里：每次变更 append 一个 `plugin:loop/change`
+//   事件（携带该会话变更后的完整 loop 列表），经 `ctx.sessionProjections`
+//   注册 `loop` 投影单元折叠。client half 用框架自带的 `useProjection('loop')`
+//   读——宿主把投影值经会话通道推给浏览器，**状态变化零网络往返即时可见**，
+//   这是官方 goal bar 的同款机制，不是插件自造的轮询/SSE。
+// - 附带收益：重启 harness 后会话日志仍在，loop 随会话复活（定时器按投影
+//   状态重建，重锚为「复活时刻 + 一个间隔」，停机期间错过的轮次不追投）。
+// - HTTP 路由只剩两个职责：浏览器→宿主的**写**通道（POST mutation，
+//   与 goal 的 remote mutation 同构）和界面语言回传（?lang=）。
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
+// 投影 schema 必须用真 zod（官方 goal 同款：schemastery 的子集 API 没有
+// .positive()/.strict()/.nullable()，而 sessionProjections 注册表按 zod 契约校验）。
+import { z as zod } from 'zod'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 
 const PLUGIN_ID = 'dsh-loop'
 
@@ -22,7 +31,7 @@ const PLUGIN_ID = 'dsh-loop'
  */
 const LOOP_SOURCE_KIND = `plugin:${PLUGIN_ID}`
 
-/** client half 轮询的活动 loop 列表路由（与 client/index.tsx 的 LOOPS_PATH 一致）。 */
+/** client half 的 mutation/语言回传路由（与 client/index.tsx 的 LOOPS_PATH 一致）。 */
 export const LOOPS_PATH = '/plugins/dsh-loop/loops'
 
 /**
@@ -112,10 +121,9 @@ function formatInterval(ms) {
 
 /**
  * Node half 的界面语言：宿主没有 locale 服务（官方命令面板的中文来自客户端写死的
- * 官方命令表），语言偏好只存在于浏览器侧。所以语言由 client half 在既有的
- * /loops 轮询上回传（`?lang=`），这里只采纳白名单值；缺失、未知或非法类型一律
- * 忽略（该路由保持只读语义，不引入写面）。从未收到过回传时为 'en'——与官方命令
- * 一致，headless/CLI 场景输出稳定。
+ * 官方命令表），语言偏好只存在于浏览器侧。所以语言由 client half 在 mutation/心跳
+ * 路由上回传（`?lang=`），这里只采纳白名单值；缺失、未知或非法类型一律忽略。
+ * 从未收到过回传时为 'en'——与官方命令一致，headless/CLI 场景输出稳定。
  */
 const SUPPORTED_UI_LANGUAGES = ['zh', 'en']
 const DEFAULT_UI_LANGUAGE = 'en'
@@ -159,36 +167,63 @@ const COMMAND_COPY = {
   },
 }
 
+/**
+ * `plugin:loop/change` 会话事件的载荷 schema：变更后该会话的**完整** loop 列表
+ * （投影契约——携带状态的事件必须携带完整状态，绝不携带裸增量）。
+ * 每行就是 client 渲染一行的全部所需（含倒计时锚点 lastDeliveredAt）。
+ */
+const loopRowSchema = zod.object({
+  id: zod.string().min(1),
+  prompt: zod.string(),
+  intervalMs: zod.number().positive(),
+  paused: zod.boolean(),
+  createdAt: zod.number(),
+  lastDeliveredAt: zod.number(),
+})
+
+/** 投影单元状态（严格可检查点化）：全量行列表，null 表示从无 loop。 */
+const loopProjectionStateSchema = zod.object({
+  loops: zod.array(loopRowSchema).nullable(),
+}).strict()
+
+/**
+ * `loop` 投影单元：折叠 `plugin:loop/change` 事件，wire 视图 = 行数组（无 loop 时 null）。
+ * stateVersion 1：首个版本。
+ */
+const loopProjectionDefinition = {
+  key: 'loop',
+  stateSchema: loopProjectionStateSchema,
+  stateVersion: 1,
+  init: () => ({ loops: null }),
+  apply: (state, event) => {
+    if (event.type !== 'plugin:loop/change') return state
+    return { loops: event.data.loops.length === 0 ? null : event.data.loops }
+  },
+  wire: {
+    viewSchema: zod.array(loopRowSchema).nullable(),
+    view: (state) => state.loops,
+  },
+}
+
 // 命名导出（cordis 插件模块形态；宿主 describe 经 loader.unwrapExports 取
 // 模块面读 `Config`——有 default 时只看 default，故不设 default 导出）。
 export const name = 'loop'
 // agents 定位/校验当前 agent；commands 注册 /loop；tools 注册 loop 工具；
-// timer 提供 ctx.interval（生命周期管理的定时器）；webServer 提供只读
-// 状态路由（client half 轮询）。
-export const inject = ['agents', 'commands', 'tools', 'timer', 'webServer']
+// timer 提供 ctx.interval（生命周期管理的定时器）；webServer 提供 mutation/
+// 语言回传路由；sessionProjections 提供会话投影注册表（loop 状态的 wire 面）。
+export const inject = ['agents', 'commands', 'tools', 'timer', 'webServer', 'sessionProjections']
 
 export function apply(ctx, config) {
-    // loopId -> { id, agent, prompt, intervalMs, lastDeliveredAt, dispose }
-    // 一个 agent 可同时持有多个 loop（loopId = `loop-<N>` 全局递增）。
+    // 运行时表：loopId -> runtime row。row 的**业务字段镜像投影行**（id/prompt/
+    // intervalMs/paused/createdAt/lastDeliveredAt），外加宿主私有件（agent 引用
+    // 与定时器 disposer，不进投影）。事件是唯一事实源：每次业务字段变化后
+    // commitSession 把该会话的全量行 append 进日志。
     const loops = new Map()
-    /**
-     * 状态推送通道（SSE）：loop 集合的任何变化（start/stop/pause/resume/edit/
-     * agent 销毁清理）都即时广播一个轻量 ping，浏览器侧的 EventSource 收到后
-     * 立即对账（重拉 GET 快照）。轮询只作兜底——这是「为什么不是立刻更新」的
-     * 正解：状态变化的唯一来源在 Node half，推送比任何轮询周期都快且更省。
-     * 事件不带数据：避免两处序列化逻辑漂移，GET 快照是唯一事实源。
-     */
-    const sseClients = new Set()
-    const notifyLoopChange = () => {
-      for (const res of [...sseClients]) {
-        try {
-          res.write('event: change\ndata: {}\n\n')
-        } catch {
-          sseClients.delete(res)
-        }
-      }
-    }
     let loopSeq = 0
+    /** loop 投影注册句柄（异步注册完成后才可 stateOf 读取）。 */
+    let loopProjectionHandle
+    /** 注册完成前创建的 agent：注册落地后补做 rehydrate（见下方注册 effect）。 */
+    const pendingRehydration = new Set()
     // 设置快照（apply 的第二个参数 = 宿主校验后的条目 config；volatile 叶是实时
     // 引用，每次重读解引用取最新值，别缓存引用本身）。
     let settings = readSettings(config)
@@ -242,7 +277,8 @@ export function apply(ctx, config) {
           const tokens = raw.split(/\s+/)
           const intervalMs = parseIntervalMs(tokens[0])
           const prompt = intervalMs === null ? raw : tokens.slice(1).join(' ')
-          const state = startLoop(invocation.agent, prompt, intervalMs ?? 60_000)
+          const finalPrompt = prompt.trim() === '' ? MAINTENANCE_PROMPT : prompt
+          const state = startLoop(invocation.agent, finalPrompt, intervalMs ?? 60_000)
           return {
             kind: 'success',
             text: copy().started(state, intervalMs ?? 60_000),
@@ -250,7 +286,6 @@ export function apply(ctx, config) {
         },
       })
     }
-    registerLoopCommand()
 
     /**
      * 采纳一次语言回传；返回语言是否变化。非白名单值（含非字符串/缺失）不改变
@@ -263,9 +298,205 @@ export function apply(ctx, config) {
       return true
     }
 
-    // client half 轮询的活动 loop 列表：按 sessionId 过滤（state.agent.id === sessionId），
-    // 并顺带回传浏览器侧语言（`?lang=`，非白名单忽略）。GET 读列表回显当前语言
-    // （向后兼容的加法字段）；POST 停指定 loop（body {id}）——状态条停止按钮走此端点。
+    /** 业务行的投影投影快照（去掉宿主私有件）。 */
+    function projectionRowOf(state) {
+      return {
+        id: state.id,
+        prompt: state.prompt,
+        intervalMs: state.intervalMs,
+        paused: state.paused === true,
+        createdAt: state.createdAt,
+        lastDeliveredAt: state.lastDeliveredAt ?? state.createdAt,
+      }
+    }
+
+    /**
+     * 把一个会话的全量 loop 行写进会话日志（`plugin:loop/change`）。事件提交即驱动
+     * 投影折叠，浏览器经会话通道即时收到新视图——这是整个插件唯一的读通道。
+     * 写失败（例如只读实例）不阻断运行时：宿主进程内表仍是本轮次的权威，
+     * 仅丧失跨重启持久性与 client 同步（记诊断日志）。
+     */
+    function commitSession(agent) {
+      const rows = [...loops.values()]
+        .filter(state => state.agent === agent)
+        .map(projectionRowOf)
+      try {
+        appendPluginRecord(agent.session, 'plugin:loop/change', { loops: rows })
+      } catch (error) {
+        console.warn(`loop: failed to commit loop/change for session ${agent.id}:`, error)
+      }
+    }
+
+    /** 停一个指定 loop；返回是否停到。 */
+    function stopLoop(loopId) {
+      const state = loops.get(loopId)
+      if (state === undefined) return false
+      state.dispose()
+      loops.delete(loopId)
+      commitSession(state.agent)
+      return true
+    }
+
+    /** 停一个 agent 的全部 loop；返回停掉的数量。 */
+    function stopAgentLoops(agent) {
+      let stopped = 0
+      for (const [loopId, state] of [...loops]) {
+        if (state.agent !== agent) continue
+        state.dispose()
+        loops.delete(loopId)
+        stopped += 1
+      }
+      if (stopped > 0) commitSession(agent)
+      return stopped
+    }
+
+    /** 该 agent 的全部活动 loop。 */
+    function agentLoops(agent) {
+      return [...loops.values()].filter(state => state.agent === agent)
+    }
+
+    /**
+     * 为一个运行时行装上定时器（start 与 rehydrate 共用）。每 tick：agent
+     * 已销毁则停止；忙则跳过本轮（不堆积 inbox）；暂停则冻结（goal 同款
+     * pause 语义）。空闲则 followup 投递 prompt，并把 lastDeliveredAt 写回
+     * 会话日志（client 倒计时锚点随之精确）。
+     */
+    function armTimer(state) {
+      const agent = state.agent
+      const deliver = () => {
+        if (ctx.agents.get(agent.id) !== agent) {
+          stopLoop(state.id)
+          return
+        }
+        if (state.paused) return
+        if (agent.status !== 'idle') return
+        state.lastDeliveredAt = Date.now()
+        agent.followup(createUserMessage({
+          content: [{ type: 'text', text: state.prompt }],
+          source: { kind: LOOP_SOURCE_KIND },
+        }))
+        commitSession(agent)
+      }
+      state.deliver = deliver
+      state.dispose = ctx.interval(deliver, state.intervalMs)
+    }
+
+    function startLoop(agent, prompt, intervalMs) {
+      const id = `loop-${++loopSeq}`
+      const state = {
+        id,
+        agent,
+        prompt,
+        intervalMs,
+        createdAt: Date.now(),
+        lastDeliveredAt: Date.now(),
+        paused: false,
+        dispose: undefined,
+        deliver: undefined,
+      }
+      armTimer(state)
+      loops.set(id, state)
+      commitSession(agent)
+      // 命令路径（用户敲 /loop）：agent 此刻空闲，立即投递第一轮；
+      // 工具路径（模型 turn 内 loop start）：agent 忙，deliver 会跳过，
+      // 本轮结束后由 interval 接管——两种场景都正确。
+      state.deliver()
+      return state
+    }
+
+    /**
+     * 会话复活时的循环重建：agent 上线后读 `loop` 投影的当前状态（由日志
+     * 事件折叠而来），为每个非终止行重建定时器。重锚语义：停机期间错过的
+     * 轮次不追投，下一次投递在「现在 + 一个间隔」；lastDeliveredAt 也重置
+     * 到现在（否则 client 倒计时显示负值/立即到期），并补一个 `plugin:loop/change`
+     * 事件让日志与运行态一致。幂等：已在运行时表里的行不动（HMR 重挂载
+     * 场景下 agent 不重建，不会走到这里）。
+     */
+    function rehydrateAgent(agent) {
+      if (loopProjectionHandle === undefined) {
+        pendingRehydration.add(agent)
+        return
+      }
+      pendingRehydration.delete(agent)
+      let rows
+      try {
+        rows = loopProjectionHandle.stateOf(agent.session)?.loops ?? null
+      } catch (error) {
+        return
+      }
+      if (rows === null || rows.length === 0) return
+      const now = Date.now()
+      let added = false
+      for (const row of rows) {
+        if (loops.has(row.id)) continue
+        const match = /^loop-(\d+)$/.exec(row.id)
+        if (match !== null) loopSeq = Math.max(loopSeq, Number(match[1]))
+        const state = {
+          id: row.id,
+          agent,
+          prompt: row.prompt,
+          intervalMs: row.intervalMs,
+          createdAt: row.createdAt,
+          lastDeliveredAt: now,
+          paused: row.paused === true,
+          dispose: undefined,
+          deliver: undefined,
+        }
+        armTimer(state)
+        loops.set(row.id, state)
+        added = true
+      }
+      // 重锚后补一个事件：投影的 lastDeliveredAt 与运行态一致，client 倒计时准确。
+      if (added) commitSession(agent)
+    }
+
+    /** 变更操作（HTTP POST 与工具/命令共用的唯一入口）：就地改行 + 提交日志。 */
+    function mutateLoop(state, payload) {
+      if (payload.op === 'stop') {
+        return stopLoop(state.id) ? { ok: true } : { ok: false, error: 'already stopped' }
+      }
+      if (payload.op === 'pause') {
+        if (!state.paused) state.paused = true
+      } else if (payload.op === 'resume') {
+        if (state.paused) {
+          state.paused = false
+          // 恢复即重锚基线：下一次投递在「现在 + 一个间隔」（立即投递会打断
+          // 用户可能的连续操作，与 /loop 启动语义不同——启动的首轮是用户显式
+          // 触发的）。
+          state.lastDeliveredAt = Date.now()
+        }
+      } else if (payload.op === 'edit') {
+        let changed = false
+        if (typeof payload.prompt === 'string' && payload.prompt.trim() !== '') {
+          state.prompt = payload.prompt
+          changed = true
+        }
+        if (typeof payload.interval === 'string') {
+          const intervalMs = parseIntervalMs(payload.interval)
+          if (intervalMs === null) {
+            return { ok: false, error: `unparsable interval: ${payload.interval}` }
+          }
+          if (intervalMs !== state.intervalMs) {
+            state.dispose()
+            state.intervalMs = intervalMs
+            armTimer(state)
+            // 改间隔重锚基线，避免沿用旧基线导致立即补投或长时间空窗。
+            state.lastDeliveredAt = Date.now()
+          }
+          changed = true
+        }
+        if (!changed) {
+          return { ok: false, error: 'edit needs a prompt or an interval' }
+        }
+      } else {
+        return { ok: false, error: `unknown op: ${payload.op}` }
+      }
+      commitSession(state.agent)
+      return { ok: true }
+    }
+
+    // client half 的写通道（POST mutation）+ 语言回传（GET/POST ?lang=）。
+    // 读列表（GET）保留为调试/兼容端点，但 client 不再依赖它——投影是唯一读通道。
     ctx.effect(() => ctx.webServer.register({
       kind: 'exact',
       path: LOOPS_PATH,
@@ -273,28 +504,10 @@ export function apply(ctx, config) {
         try {
           const url = new URL(req.url ?? '/', 'http://dsh.internal')
           const method = (req.method ?? 'GET').toUpperCase()
-          // SSE 订阅端点（GET ?events=1）：长连接持有在 sseClients 里，任何
-          // loop 变更即时收到 ping。无鉴权差异（与快照路由同面），不携带数据。
-          if (method === 'GET' && url.searchParams.get('events') === '1') {
-            res.writeHead(200, {
-              'content-type': 'text/event-stream; charset=utf-8',
-              'cache-control': 'no-cache',
-              'connection': 'keep-alive',
-            })
-            res.write('retry: 2000\n\n')
-            sseClients.add(res)
-            req.on('close', () => { sseClients.delete(res) })
-            // 保持连接：30s 一次注释心跳，防中间代理静默断连后客户端不知。
-            const heartbeat = setInterval(() => {
-              try {
-                res.write(': hb\n\n')
-              } catch {
-                clearInterval(heartbeat)
-                sseClients.delete(res)
-              }
-            }, 30_000)
-            req.on('close', () => { clearInterval(heartbeat) })
-            return
+          // 语言回传：采纳白名单值；翻转时重注册命令（description 以当前语言为准）。
+          if (adoptUiLanguage(url.searchParams.get('lang'))) {
+            disposeLoopCommand?.()
+            registerLoopCommand()
           }
           if (method === 'POST') {
             let body = ''
@@ -312,7 +525,7 @@ export function apply(ctx, config) {
               return
             }
             // op：缺省 'stop'（向后兼容旧 client 的 {id} stop 语义）；
-            // pause/resume/edit 是 0.5 加法，对齐官方 goal bar 的三功能。
+            // pause/resume/edit 对齐官方 goal bar 的三功能。
             const op = String(payload.op ?? 'stop')
             const state = loops.get(id)
             if (state === undefined) {
@@ -320,81 +533,27 @@ export function apply(ctx, config) {
               res.end(JSON.stringify({ ok: false, id }))
               return
             }
-            if (op === 'stop') {
-              stopLoop(id)
-            } else if (op === 'pause') {
-              if (!state.paused) {
-                state.paused = true
-                // 暂停即冻结投递；计时器本体保留（resume 时按当前时刻重新计满
-                // 一个间隔），已跳过的 tick 不追投——与 goal 的 pause 语义一致
-                // （暂停期间不消耗轮次）。
-              }
-            } else if (op === 'resume') {
-              if (state.paused) {
-                state.paused = false
-                // 恢复即重锚基线：下一次投递在「现在 + 一个间隔」（立即投递
-                // 会打断用户可能的连续操作，与 /loop 启动语义不同——启动的
-                // 首轮是用户显式触发的）。
-                state.lastDeliveredAt = Date.now()
-              }
-            } else if (op === 'edit') {
-              let changed = false
-              if (typeof payload.prompt === 'string' && payload.prompt.trim() !== '') {
-                state.prompt = payload.prompt
-                changed = true
-              }
-              if (typeof payload.interval === 'string') {
-                const intervalMs = parseIntervalMs(payload.interval)
-                if (intervalMs === null) {
-                  res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-                  res.end(JSON.stringify({ ok: false, id, error: `unparsable interval: ${payload.interval}` }))
-                  return
-                }
-                if (intervalMs !== state.intervalMs) {
-                  state.dispose()
-                  state.intervalMs = intervalMs
-                  state.dispose = ctx.interval(state.deliver, intervalMs)
-                  // 改间隔重锚基线，避免沿用旧基线导致立即补投或长时间空窗。
-                  state.lastDeliveredAt = Date.now()
-                }
-                changed = true
-              }
-              if (!changed) {
-                res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-                res.end(JSON.stringify({ ok: false, id, error: 'edit needs a prompt or an interval' }))
-                return
-              }
-            } else {
+            const result = mutateLoop(state, { ...payload, op })
+            if (!result.ok) {
               res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
-              res.end(JSON.stringify({ ok: false, id, error: `unknown op: ${op}` }))
+              res.end(JSON.stringify({ ok: false, id, error: result.error }))
               return
             }
-            notifyLoopChange()
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
             res.end(JSON.stringify({ ok: true, id, op }))
             return
           }
           const sessionId = url.searchParams.get('sessionId') ?? ''
-          // 语言回传：采纳白名单值；翻转时重注册命令（description 以当前语言为准）。
-          if (adoptUiLanguage(url.searchParams.get('lang'))) {
-            disposeLoopCommand?.()
-            registerLoopCommand()
-          }
-          const now = Date.now()
           const rows = []
           for (const [loopId, state] of loops) {
             if (sessionId !== '' && state.agent.id !== sessionId) continue
-            const nextTick = state.lastDeliveredAt === undefined
-              ? now
-              : state.lastDeliveredAt + state.intervalMs
+            const row = projectionRowOf(state)
             rows.push({
+              ...row,
               id: loopId,
               agentId: state.agent.id,
-              prompt: state.prompt,
-              intervalMs: state.intervalMs,
               intervalText: formatInterval(state.intervalMs),
-              nextTickAt: nextTick,
-              paused: state.paused === true,
+              nextTickAt: row.lastDeliveredAt + state.intervalMs,
             })
           }
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
@@ -406,81 +565,35 @@ export function apply(ctx, config) {
           res.end(JSON.stringify({ error: message }))
         }
       },
-    }), 'loop: status + stop route')
+    }), 'loop: mutation + language route')
 
-    /** 停一个指定 loop；返回是否停到。 */
-    function stopLoop(loopId) {
-      const state = loops.get(loopId)
-      if (state === undefined) return false
-      state.dispose()
-      loops.delete(loopId)
-      notifyLoopChange()
-      return true
-    }
+    // 异步注册 `loop` 投影单元。注册完成后立刻盘点全部在册 agent 补做
+    // rehydrate——`agent/created` 可能先于注册完成触发（句柄未就绪时
+    // rehydrate 早退），只靠事件钩子会漏掉这批 agent。
+    ctx.effect(async () => {
+      registerLoopCommand()
+      loopProjectionHandle = await ctx.sessionProjections.register(loopProjectionDefinition)
+      for (const agent of ctx.agents.list()) rehydrateAgent(agent)
+      for (const agent of [...pendingRehydration]) rehydrateAgent(agent)
+    }, 'loop: projection registration')
 
-    /** 停一个 agent 的全部 loop；返回停掉的数量。 */
-    function stopAgentLoops(agent) {
-      let stopped = 0
-      for (const [loopId, state] of [...loops]) {
-        if (state.agent !== agent) continue
-        state.dispose()
-        loops.delete(loopId)
-        stopped += 1
-      }
-      if (stopped > 0) notifyLoopChange()
-      return stopped
-    }
-
-    /** 该 agent 的全部活动 loop。 */
-    function agentLoops(agent) {
-      return [...loops.values()].filter(state => state.agent === agent)
-    }
-
-    function startLoop(agent, prompt, intervalMs) {
-      const id = `loop-${++loopSeq}`
-      const state = {
-        id,
-        agent,
-        prompt,
-        intervalMs,
-        lastDeliveredAt: undefined,
-        paused: false,
-        dispose: undefined,
-        deliver: undefined,
-      }
-      // 每 tick：agent 已销毁则停止；忙则跳过本轮（不堆积 inbox）；暂停则
-      // 冻结（goal 同款 pause 语义：轮次在暂停期间不消耗，恢复后重锚基线）。
-      // 空闲则 followup 投递 prompt。setInterval 语义是首个 tick 要等
-      // 一个完整间隔，所以启动时立即补投第一轮（对齐 Claude Code /loop
-      // "立即开始 + 周期重复"），之后由 interval 周期投递。
-      const deliver = () => {
-        if (ctx.agents.get(agent.id) !== agent) {
-          stopLoop(id)
-          return
-        }
-        if (state.paused) return
-        if (agent.status !== 'idle') return
-        state.lastDeliveredAt = Date.now()
-        agent.followup(createUserMessage({
-          content: [{ type: 'text', text: state.prompt }],
-          source: { kind: LOOP_SOURCE_KIND },
-        }))
-      }
-      state.deliver = deliver
-      state.dispose = ctx.interval(deliver, intervalMs)
-      loops.set(id, state)
-      notifyLoopChange()
-      // 命令路径（用户敲 /loop）：agent 此刻空闲，立即投递第一轮；
-      // 工具路径（模型 turn 内 loop start）：agent 忙，deliver 会跳过，
-      // 本轮结束后由 interval 接管——两种场景都正确。
-      deliver()
-      return state
-    }
+    // agent 上线即复活其会话的 loop（进程重启后的续跑入口）。
+    ctx.on('agent/created', ({ agent }) => {
+      // 投影注册是异步的；此时句柄可能尚未就绪，退化为下一轮事件再读。
+      // 官方注册表与 agents 注册顺序保证业务插件 apply 时两者服务已可用，
+      // 句柄 await 在 effect 里排队，先于绝大多数 agent 创建完成。
+      ctx.setTimeout(() => { rehydrateAgent(agent) }, 0)
+    })
 
     // agent 销毁时清理其全部循环，防止 Map 泄漏与对已死 agent 的定时投递。
-    // payload 形如 { agent }（0.1 曾直接传 agent 对象）。
+    // 注意：不 commit——agent/session 已死，日志不可再写；会话日志中的行
+    // 由下次复活时的 rehydrate 重新解释（agent 再上线即续跑）。
     ctx.on('agent/disposed', (payload) => {
-      stopAgentLoops(payload.agent)
+      for (const [loopId, state] of [...loops]) {
+        if (state.agent !== payload.agent) continue
+        state.dispose()
+        loops.delete(loopId)
+      }
     })
 
     /** 工具：模型自调节入口（start/stop/status/list）。设置页可按工具开关——

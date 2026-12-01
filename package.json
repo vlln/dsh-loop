@@ -1,7 +1,7 @@
 {
   "name": "@vlln/dsh-loop",
   "description": "定时循环插件：/loop 命令 + loop 工具 + 活动状态条（官方 dock 槽）+ 设置页（工具暴露开关）",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "main": "lib/index.mjs",
   "icon": "./icon.svg",
@@ -33,9 +33,11 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
     "@deepseek-ai/dsh-llm": "^0.2.0-rc.1",
-    "@deepseek-ai/schemastery": "^3.18.1",
+    "@deepseek-ai/dsh-session": "^0.2.0-rc.1",
     "@deepseek-ai/dsh-tools": "^0.2.0-rc.1",
-    "react": "^18.2.0"
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "react": "^18.2.0",
+    "zod": "^4.6.6"
   },
   "engines": {
     "node": ">=24.9.0",
@@ -46,7 +48,8 @@
   },
   "devDependencies": {
     "tsdown": "0.22.2",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "zod": "4.6.6"
   },
   "license": "MIT",
   "repository": {
