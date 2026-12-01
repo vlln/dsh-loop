@@ -47,6 +47,27 @@ export const LOOP_SETTINGS_DEFAULTS = Object.freeze({
 })
 
 /**
+ * 一轮循环注入的结构化文本（对齐官方 goal_round 的 XML 包裹格式）：
+ * 首行元信息（loop id、轮次），空行后是用户 prompt 本体。
+ */
+function renderLoopRound(loopId, round, prompt) {
+  return '<loop_round>\n'
+    + `Loop: ${loopId}\n`
+    + `Round: ${round}\n\n`
+    + prompt + '\n'
+    + '</loop_round>'
+}
+
+/** 循环终止注入：告知 agent 该 loop 不再产生轮次（含停因）。 */
+function renderLoopEnd(loopId, prompt, reason) {
+  return '<loop_end>\n'
+    + `Loop: ${loopId}\n`
+    + `Reason: ${reason}\n\n`
+    + `The loop for the following prompt has stopped and will not inject further rounds:\n${prompt}\n`
+    + '</loop_end>'
+}
+
+/**
  * 用户可写设置（保存即生效，无需重启：宿主把标了 `.volatile()` 的叶换成实时
  * 引用原地提交，**不重挂载**条目，随后发 `loader/volatile-update`；本插件重读
  * 快照并按工具表动态注册/注销各工具。工具 schemas 在每次会话组装与每轮 prompt
@@ -179,6 +200,11 @@ const loopRowSchema = zod.object({
   paused: zod.boolean(),
   createdAt: zod.number(),
   lastDeliveredAt: zod.number(),
+  // 暂停时刻冻结的剩余毫秒（unpaused 时无意义，恒为 null；暂停语义 =
+  // 冻结倒计时，恢复时按剩余量续跑而不是重新计时）。
+  remainingMs: zod.number().nullable().default(null),
+  // 已投递轮次计数（<loop_round> 注入的 Round 元信息；重启后随日志续计）。
+  deliveries: zod.number().default(0),
 })
 
 /** 投影单元状态（严格可检查点化）：全量行列表，null 表示从无 loop。 */
@@ -193,7 +219,7 @@ const loopProjectionStateSchema = zod.object({
 const loopProjectionDefinition = {
   key: 'loop',
   stateSchema: loopProjectionStateSchema,
-  stateVersion: 1,
+  stateVersion: 2,
   init: () => ({ loops: null }),
   apply: (state, event) => {
     if (event.type !== 'plugin:loop/change') return state
@@ -307,6 +333,8 @@ export function apply(ctx, config) {
         paused: state.paused === true,
         createdAt: state.createdAt,
         lastDeliveredAt: state.lastDeliveredAt ?? state.createdAt,
+        remainingMs: state.paused === true ? (state.remainingMs ?? state.intervalMs) : null,
+        deliveries: state.deliveries ?? 0,
       }
     }
 
@@ -327,26 +355,38 @@ export function apply(ctx, config) {
       }
     }
 
-    /** 停一个指定 loop；返回是否停到。 */
-    function stopLoop(loopId) {
+    /**
+     * 停一个指定 loop；返回是否停到。默认向 agent 注入一条 <loop_end>
+     * 终止告知（用户语义：loop 停止也是一次上下文注入，让 agent 知道
+     * 不再会有后续轮次）。`silent` 用于 agent 已死的清理路径——死 agent
+     * 无法消费注入。
+     */
+    function stopLoop(loopId, { silent = false } = {}) {
       const state = loops.get(loopId)
       if (state === undefined) return false
       state.dispose()
       loops.delete(loopId)
       commitSession(state.agent)
+      if (!silent && ctx.agents.get(state.agent.id) === state.agent) {
+        try {
+          state.agent.followup(createUserMessage({
+            content: [{ type: 'text', text: renderLoopEnd(state.id, state.prompt, 'stopped') }],
+            source: { kind: LOOP_SOURCE_KIND, loopId: state.id, end: true },
+          }))
+        } catch {
+          // 注入失败（例如 agent 正销毁）不阻断停止本身。
+        }
+      }
       return true
     }
 
-    /** 停一个 agent 的全部 loop；返回停掉的数量。 */
+    /** 停一个 agent 的全部 loop（注入终止告知）；返回停掉的数量。 */
     function stopAgentLoops(agent) {
       let stopped = 0
       for (const [loopId, state] of [...loops]) {
         if (state.agent !== agent) continue
-        state.dispose()
-        loops.delete(loopId)
-        stopped += 1
+        if (stopLoop(loopId)) stopped += 1
       }
-      if (stopped > 0) commitSession(agent)
       return stopped
     }
 
@@ -361,24 +401,63 @@ export function apply(ctx, config) {
      * pause 语义）。空闲则 followup 投递 prompt，并把 lastDeliveredAt 写回
      * 会话日志（client 倒计时锚点随之精确）。
      */
+    /**
+     * 把一个 loop 的注入排进 agent inbox。机制（用户澄清的语义）：注入即一
+     * 次 followup 排队——agent 空闲则立刻开一轮；agent 在 turn 中则在当前
+     * turn 结束后被消费。因此**忙不跳过**：漏掉 tick 等于漏掉一整轮。但
+     * 一个 loop 至多允许一条在途注入——turn 很长时多个 tick 不堆积重复
+     * 轮次（排队中的那条已代表「欠一轮」）。
+     */
+    function enqueueInjection(state) {
+      const agent = state.agent
+      const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+        .some(message => message.source?.kind === LOOP_SOURCE_KIND && message.source?.loopId === state.id)
+      if (pending) return false
+      const round = (state.deliveries ?? 0) + 1
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: renderLoopRound(state.id, round, state.prompt) }],
+        source: { kind: LOOP_SOURCE_KIND, loopId: state.id, round },
+      }))
+      state.deliveries = round
+      state.lastDeliveredAt = Date.now()
+      commitSession(agent)
+      return true
+    }
+
+    /**
+     * 为一个运行时行装上定时器（start 与 rehydrate 共用）。暂停时定时器
+     * 照常空转（tick 无操作），倒计时状态全部由 remainingMs/lastDeliveredAt
+     * 承载——恢复路径按剩余量续排，不是重新计时。
+     */
     function armTimer(state) {
       const agent = state.agent
       const deliver = () => {
         if (ctx.agents.get(agent.id) !== agent) {
-          stopLoop(state.id)
+          stopLoop(state.id, { silent: true })
           return
         }
         if (state.paused) return
-        if (agent.status !== 'idle') return
-        state.lastDeliveredAt = Date.now()
-        agent.followup(createUserMessage({
-          content: [{ type: 'text', text: state.prompt }],
-          source: { kind: LOOP_SOURCE_KIND },
-        }))
-        commitSession(agent)
+        enqueueInjection(state)
       }
       state.deliver = deliver
       state.dispose = ctx.interval(deliver, state.intervalMs)
+    }
+
+    /**
+     * 暂停后恢复：先按冻结的 remainingMs 排一个一次性 timeout，到点后注入
+     * 一轮并回到 interval 节奏（interval 的相位无所谓准不准——剩余量到期
+     * 这一轮本身就是续点）。
+     */
+    function resumeTimer(state) {
+      state.dispose()
+      const agent = state.agent
+      const remaining = Math.max(0, state.remainingMs ?? state.intervalMs)
+      state.dispose = ctx.timeout(() => {
+        if (ctx.agents.get(agent.id) !== agent || state.paused) return
+        state.dispose()
+        armTimer(state)
+        state.deliver()
+      }, remaining)
     }
 
     function startLoop(agent, prompt, intervalMs) {
@@ -431,14 +510,19 @@ export function apply(ctx, config) {
         if (loops.has(row.id)) continue
         const match = /^loop-(\d+)$/.exec(row.id)
         if (match !== null) loopSeq = Math.max(loopSeq, Number(match[1]))
+        const paused = row.paused === true
         const state = {
           id: row.id,
           agent,
           prompt: row.prompt,
           intervalMs: row.intervalMs,
           createdAt: row.createdAt,
+          // 未暂停行重锚为「现在」（停机期不追投）；暂停行保留冻结语义
+          // （lastDeliveredAt 仅作展示锚点，倒计时由 remainingMs 承载）。
           lastDeliveredAt: now,
-          paused: row.paused === true,
+          paused,
+          remainingMs: paused ? Math.max(0, row.remainingMs ?? row.intervalMs) : null,
+          deliveries: row.deliveries ?? 0,
           dispose: undefined,
           deliver: undefined,
         }
@@ -456,14 +540,19 @@ export function apply(ctx, config) {
         return stopLoop(state.id) ? { ok: true } : { ok: false, error: 'already stopped' }
       }
       if (payload.op === 'pause') {
-        if (!state.paused) state.paused = true
+        if (!state.paused) {
+          state.paused = true
+          // 冻结倒计时：记下距下一次注入的剩余量（恢复时按它续跑，不是
+          // 重新计时；重启复活同样按剩余量续跑）。
+          const elapsed = Date.now() - (state.lastDeliveredAt ?? state.createdAt)
+          state.remainingMs = Math.max(0, state.intervalMs - Math.max(0, elapsed))
+        }
       } else if (payload.op === 'resume') {
         if (state.paused) {
           state.paused = false
-          // 恢复即重锚基线：下一次投递在「现在 + 一个间隔」（立即投递会打断
-          // 用户可能的连续操作，与 /loop 启动语义不同——启动的首轮是用户显式
-          // 触发的）。
-          state.lastDeliveredAt = Date.now()
+          // 续跑而非重计：按冻结的剩余量排一次性 timeout，到点后回到
+          // interval 节奏（详见 resumeTimer）。
+          resumeTimer(state)
         }
       } else if (payload.op === 'edit') {
         let changed = false
@@ -479,9 +568,17 @@ export function apply(ctx, config) {
           if (intervalMs !== state.intervalMs) {
             state.dispose()
             state.intervalMs = intervalMs
-            armTimer(state)
-            // 改间隔重锚基线，避免沿用旧基线导致立即补投或长时间空窗。
-            state.lastDeliveredAt = Date.now()
+            if (state.paused) {
+              // 暂停中改间隔：冻结续存，剩余量 capped 到新间隔（比例不缩
+              // 放——简单可预期），重排 armTimer（暂停时空转，恢复时由
+              // resumeTimer 重排）。
+              state.remainingMs = Math.min(state.remainingMs ?? intervalMs, intervalMs)
+              armTimer(state)
+            } else {
+              armTimer(state)
+              // 改间隔重锚基线，避免沿用旧基线导致立即补投或长时间空窗。
+              state.lastDeliveredAt = Date.now()
+            }
           }
           changed = true
         }
@@ -591,6 +688,7 @@ export function apply(ctx, config) {
     ctx.on('agent/disposed', (payload) => {
       for (const [loopId, state] of [...loops]) {
         if (state.agent !== payload.agent) continue
+        // 死 agent 无法消费注入也无法再写日志：纯运行时清理。
         state.dispose()
         loops.delete(loopId)
       }
@@ -607,31 +705,28 @@ export function apply(ctx, config) {
     const toolDefinitions = {
       loop: defineTool({
         name: 'loop',
-        description: 'Start, stop, or inspect scheduled loops on the current agent. '
-          + 'Multiple loops may run in parallel; start creates a new one each time. '
-          + 'A loop re-delivers a prompt every interval; use it for polling, PR babysitting, '
-          + 'or build-fix-test cycles. The model may adjust the interval or stop the loop '
-          + 'each round, which is the self-paced mode.',
+        description: 'Manage timed loops on the current agent. '
+          + 'A loop injects its prompt as a user message once per interval; '
+          + 'each injection starts a fresh turn, or is queued for the end of the current turn. '
+          + 'Multiple loops may run in parallel; start always adds one.',
         parameters: {
           action: {
             type: 'string',
             required: true,
             enum: ['start', 'stop', 'status', 'list'],
-            description: '"start" creates a new loop (multiple may run in parallel, start always adds one); '
-              + '"stop" stops the loop named by loop_id, or all loops of this session when loop_id is omitted; '
-              + '"status" and "list" are the same read-only listing of this session\'s active loops.',
+            description: '"start" creates a new loop; "stop" stops the loop named by loop_id, or all loops of this session when loop_id is omitted; "status"/"list" list the active loops of this session.',
           },
           prompt: {
             type: 'string',
-            description: 'Required for "start": the instruction re-delivered every interval. Keep it self-contained — each delivery starts a fresh turn.',
+            description: 'For "start": the text injected every interval. Keep it self-contained — each injection is a fresh turn.',
           },
           interval: {
             type: 'string',
-            description: 'Only for "start": delay between deliveries as a number plus unit suffix, e.g. "30s", "5m" (default unit is minutes), "1h", "2d". Defaults to "1m".',
+            description: 'For "start": time between injections as a number plus unit suffix, e.g. "30s", "5m" (default unit minutes), "1h", "2d". Defaults to "1m".',
           },
           loop_id: {
             type: 'string',
-            description: 'Only for "stop": the exact loop id (loop-<N>) from a start result or a status/list output. Omit to stop every loop of this session.',
+            description: 'For "stop": the exact loop id (loop-<N>) from a start result or a status/list output. Omit to stop every loop of this session.',
           },
         },
         output: {

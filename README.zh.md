@@ -8,7 +8,7 @@
   <img src="https://badgen.net/badge/license/MIT/green" alt="license">
 </p>
 
-按固定间隔向当前 agent 重复投递 prompt——适合轮询、PR 看护、build-fix-test 循环。对齐 Claude Code 的 `/loop` 语义，**一个会话可同时跑多个循环**。形态：官方 **bundle 插件**（`dsh.bundle` + dshClient 通道），0 patch。
+按固定间隔向当前 agent 注入 prompt（每轮一次上下文注入，忙时排队到当前 turn 结束）。对齐 Claude Code 的 `/loop` 语义，**一个会话可同时跑多个循环**。形态：官方 **bundle 插件**（`dsh.bundle` + dshClient 通道），0 patch。
 
 ## 效果
 
@@ -86,7 +86,12 @@ loop action=status
 loop action=stop loop_id="loop-2"
 ```
 
-循环活在当前 harness 进程，随进程退出消失（不跨重启持久化，与 Claude Code `/loop` 一致）。
+## 机制
+
+- **注入**：每次到点投递一条 `<loop_round>` 结构化用户消息（XML 包裹，首行是 loop id 与轮次元信息）。agent 空闲则立即开新一轮；agent 正在 turn 中则排队，在**当前 turn 结束后**注入——所以 loop 不需要 agent 长驻等待，时间流逝期间可以安心干别的。一个 loop 至多一条在途注入（长 turn 不会堆积重复轮次）。
+- **停止注入**：loop 被停止时投递一条 `<loop_end>` 终止告知，agent 明确知道不会再有后续轮次。
+- **暂停 = 冻结倒计时**：暂停时刻记下剩余量，恢复后**按剩余量续跑**（不是重新计时）；界面显示「已暂停 · 剩 Xs」。
+- **跨重启续跑**：loop 状态写在会话日志里（官方会话投影机制，与 goal 同构），重启 harness 后随会话复活；停机期间错过的轮次不追投，重锚为「复活时刻 + 一个间隔」；暂停的 loop 按冻结剩余量续跑。
 
 ## 开发
 

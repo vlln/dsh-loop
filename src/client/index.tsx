@@ -96,6 +96,7 @@ const NS = 'loop'
 const zh = {
   'active': '循环中',
   'paused': '已暂停',
+  'pausedRemaining': '已暂停 · 剩 {countdown}',
   'next': '下次 {countdown}',
   'loops.running': '{count} 个循环运行中',
   'open': '展开',
@@ -114,6 +115,7 @@ type LoopKey = keyof typeof zh
 const en = {
   'active': 'Looping',
   'paused': 'Paused',
+  'pausedRemaining': 'paused · {countdown} left',
   'next': 'next {countdown}',
   'loops.running': '{count} loop(s) running',
   'open': 'Expand',
@@ -202,6 +204,8 @@ interface ProjectionLoop {
   prompt: string
   intervalMs: number
   paused: boolean
+  /** 暂停时冻结的剩余毫秒；未暂停为 null。倒计时按它显示冻结值，不随时间递减。 */
+  remainingMs?: number | null
   createdAt: number
   lastDeliveredAt: number
 }
@@ -218,6 +222,11 @@ function formatIntervalText(ms: number): string {
 /** 下一次 tick 倒计时（秒）；已过则显示 0。 */
 function countdownTo(nextTickAt: number): number {
   return Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000))
+}
+
+/** 暂停行倒计时文本：冻结剩余量（毫秒）→ 倒计时同款格式。 */
+function frozenCountdownText(remainingMs: number | null | undefined): string {
+  return countdownTextOf(Date.now() + Math.max(0, remainingMs ?? 0))
 }
 
 /** 倒计时文本：秒数 <60s 显示精确秒，否则显示分钟近似（避免长间隔时的大数字刷屏）。 */
@@ -525,7 +534,7 @@ export function LoopBar(
     if (editingId === loop.id) return editBar(loop)
     const paused = loop.paused === true
     const caption = paused
-      ? formatIntervalText(loop.intervalMs)
+      ? `${formatIntervalText(loop.intervalMs)} · ${t('pausedRemaining', { countdown: frozenCountdownText(loop.remainingMs) })}`
       : `${formatIntervalText(loop.intervalMs)} · ${t('next', { countdown: countdownTextOf(loop.lastDeliveredAt + loop.intervalMs) })}`
     return (
       <div key={loop.id} data-loop-bar="" style={{ ...CARD_CHROME, ...ROW_CHROME }}>
@@ -539,7 +548,7 @@ export function LoopBar(
         </span>
         {/* prompt：主文本（官方 `.objective`），省略号截断 */}
         <span style={OBJECTIVE_STYLE}>{loop.prompt}</span>
-        {/* 间隔 + 倒计时（goal 无此段，沿用本插件 caption 节奏）；暂停时只显示间隔。 */}
+        {/* 间隔 + 倒计时（goal 无此段，沿用本插件 caption 节奏）；暂停时显示冻结剩余量。 */}
         <span style={CAPTION_STYLE}>{caption}</span>
         {/* 官方 `.actions`：编辑 / 删除 / 暂停|恢复（goal 同款顺序与 8px 间隙）。 */}
         <span style={ACTIONS_STYLE}>
@@ -658,7 +667,7 @@ export function LoopBar(
               <span style={OBJECTIVE_STYLE}>{loop.prompt}</span>
               <span style={CAPTION_STYLE}>
                 {loop.paused === true
-                  ? `${formatIntervalText(loop.intervalMs)} · ${t('paused')}`
+                  ? `${formatIntervalText(loop.intervalMs)} · ${t('pausedRemaining', { countdown: frozenCountdownText(loop.remainingMs) })}`
                   : `${formatIntervalText(loop.intervalMs)} · ${t('next', { countdown: countdownTextOf(loop.lastDeliveredAt + loop.intervalMs) })}`}
               </span>
               {/* 展开列表行：同标准行三动作（编辑在展开列表里收起该行编辑态较
